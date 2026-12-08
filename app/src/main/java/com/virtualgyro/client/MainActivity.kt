@@ -84,6 +84,7 @@ class MainActivity : AppCompatActivity() {
         tvStatus.text = when {
             !running -> "Chưa chạy"
             paused -> "Đã tạm dừng"
+            GyroUdpService.needsCalibration -> "Đang hiệu chỉnh - đặt cảm biến nằm yên ~1 giây"
             else -> "Đang chạy"
         }
 
