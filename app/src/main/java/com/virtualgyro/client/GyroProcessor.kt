@@ -8,11 +8,13 @@ import kotlin.math.sqrt
 // Truoc day phan nay nam trong firmware (v2); gio ESP chi doc MPU6050 + gui di,
 // app lam het: tru bias, tu hieu chinh khi nam yen, vung chet mem, do nhay.
 //
-// Goi UDP v3 tu ESP (16 byte):
+// Goi UDP v3 tu ESP (16 byte; firmware v3.1 them 4 byte timestamp = 20 byte):
 //   [0]      0xA5  (magic)
 //   [1]      so thu tu (uint8, quay vong)
 //   [2..15]  14 byte thanh ghi MPU6050 0x3B..0x48, big-endian, y nguyen:
 //            AX AY AZ TEMP GX GY GZ  (moi gia tri int16)
+//   [16..19] (chi v3.1) micros() cua ESP luc doc mau, uint32 little-endian
+//            -> chi dung de do tre trong bang debug, khong anh huong gyro.
 // Thang gyro +-1000 deg/s (GYRO_CONFIG = 0x10) -> 32.8 LSB/(deg/s).
 //
 // Class nay KHONG phu thuoc Android de test duoc tren JVM thuong.
@@ -31,6 +33,7 @@ class GyroProcessor(
 
     companion object {
         const val PACKET_LEN = 16
+        const val PACKET_LEN_TS = 20
         const val PACKET_MAGIC = 0xA5
 
         // Phai khop SEND_HZ trong firmware. Chi dung de dinh cua so "nam yen"
@@ -60,6 +63,17 @@ class GyroProcessor(
     /** false cho toi khi cam bien nam yen ~1 giay lan dau (hoac co bias da luu). */
     @Volatile var calibrated = false
         private set
+
+    // Thong tin goi vua xu ly xong (cho bang debug). Chi doc tu luong nhan.
+    var lastSeq = 0
+        private set
+    var lastHasTs = false
+        private set
+    var lastEspMicros = 0
+        private set
+
+    /** Bias hien tai (deg/s) cua truc i - chi de hien thi debug. */
+    fun biasDps(i: Int): Float = bias[i]
 
     private val bias = FloatArray(3)
     private val savedBias = FloatArray(3)
@@ -99,7 +113,16 @@ class GyroProcessor(
      * do nhay); la 0,0,0 khi cam bien bao loi.
      */
     fun processPacket(buf: ByteArray, len: Int, out: FloatArray): Boolean {
-        if (len != PACKET_LEN || (buf[0].toInt() and 0xFF) != PACKET_MAGIC) return false
+        if ((len != PACKET_LEN && len != PACKET_LEN_TS) || (buf[0].toInt() and 0xFF) != PACKET_MAGIC) return false
+
+        lastSeq = buf[1].toInt() and 0xFF
+        lastHasTs = len == PACKET_LEN_TS
+        if (lastHasTs) {
+            lastEspMicros = (buf[16].toInt() and 0xFF) or
+                ((buf[17].toInt() and 0xFF) shl 8) or
+                ((buf[18].toInt() and 0xFF) shl 16) or
+                ((buf[19].toInt() and 0xFF) shl 24)
+        }
 
         for (i in 0 until 3) {
             accel[i] = s16(buf, 2 + 2 * i)

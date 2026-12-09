@@ -7,7 +7,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -29,6 +32,11 @@ import kotlin.concurrent.thread
 // "VGHI": cu ~0.5 giay app gui 4 byte nay ve ESP (dia chi lay tu goi vua nhan)
 // de ESP biet dia chi dien thoai va chuyen tu broadcast sang unicast. Broadcast
 // hay bi router giu lai den nhip DTIM roi moi phat -> tre + giat.
+//
+// Debug: LinkStats do moi giay (cach nhau giua cac goi, che do unicast/broadcast,
+// mat goi, tre them theo timestamp ESP, thoi gian xu ly, loi vong nhan) -> hien o
+// MainActivity va ghi logcat tag "VGDebug". unicastEnabled = tat/bat gui "VGHI"
+// de so sanh unicast voi broadcast ngay tren may.
 //
 // Xu ly mat ket noi: soTimeout CHI la chu ky poll ngan (de vong lap khong
 // block vinh vien), KHONG phai nguong mat ket noi. Nguong that
@@ -57,15 +65,23 @@ class GyroUdpService : Service() {
         @Volatile var isServiceRunning = false
         @Volatile var isPaused = false
 
+        /** So lieu duong truyen (bang debug o MainActivity). */
+        val stats = LinkStats()
+
+        /** false = ngung gui "VGHI": ESP quay lai broadcast sau ~3 giay (de so sanh). */
+        @Volatile var unicastEnabled = true
+
         /** true khi dang nhan du lieu tho nhung cam bien chua nam yen de do bias. */
         @Volatile var needsCalibration = false
     }
 
     @Volatile private var running = false
     private var udpSocket: DatagramSocket? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate() {
         super.onCreate()
+        stats.onRoll = { Log.i("VGDebug", stats.oneLine(it)) }
         startForeground(NOTIF_ID, buildNotification("Đang chờ dữ liệu gyro..."))
         running = true
         isServiceRunning = true
@@ -90,6 +106,13 @@ class GyroUdpService : Service() {
         val buf = ByteArray(64)
         val zeroBuf = ByteArray(12) // toan 0 san (3x float32 0.0f) - dung khi mat ket noi/tam dung
         val processor = GyroProcessor(PrefsBiasStore(applicationContext))
+        stats.extraLine = {
+            String.format(
+                java.util.Locale.US, "Bias °/s %+.2f %+.2f %+.2f (%s)",
+                processor.biasDps(0), processor.biasDps(1), processor.biasDps(2),
+                if (processor.calibrated) "đã HC" else "chưa HC"
+            )
+        }
         val sample = FloatArray(3)
         val outBytes = ByteArray(12)
         val outBuf = ByteBuffer.wrap(outBytes).order(ByteOrder.LITTLE_ENDIAN)
@@ -112,16 +135,19 @@ class GyroUdpService : Service() {
                 if (relaySocket == null || relaySocket!!.isClosed) {
                     // NODELAY: moi mau 12 byte phai di ngay, khong cho gop (Nagle).
                     relaySocket = Socket(RELAY_HOST, RELAY_PORT).apply { tcpNoDelay = true }
+                    stats.onRelayConnect()
                 }
 
                 // Bao dia chi dien thoai cho ESP (loi o day KHONG duoc lam rot vong lap).
                 val addr = espAddr
                 val nowMs = System.currentTimeMillis()
-                if (addr != null && nowMs - lastHelloAtMs >= HELLO_EVERY_MS) {
+                if (unicastEnabled && addr != null && nowMs - lastHelloAtMs >= HELLO_EVERY_MS) {
                     lastHelloAtMs = nowMs
+                    var ok = true
                     try {
                         udpSocket!!.send(DatagramPacket(HELLO, HELLO.size, addr, UDP_PORT))
-                    } catch (_: Exception) {}
+                    } catch (_: Exception) { ok = false }
+                    stats.onHello(ok)
                 }
 
                 val packet = DatagramPacket(buf, buf.size)
@@ -129,6 +155,7 @@ class GyroUdpService : Service() {
                     udpSocket!!.receive(packet)
                 } catch (e: SocketTimeoutException) {
                     // Chi la 1 chu ky poll khong co goi - CHUA chac mat ket noi that.
+                    stats.tick(System.nanoTime())
                     val silentForMs = System.currentTimeMillis() - lastPacketAtMs
                     if (connected && (isPaused || silentForMs >= DISCONNECT_THRESHOLD_MS)) {
                         connected = false
@@ -144,8 +171,15 @@ class GyroUdpService : Service() {
                     continue
                 }
 
-                // v3 (16 byte, tho) -> xu ly trong app; v1/v2 (12 byte) -> da xu ly san.
+                val t0 = System.nanoTime()  // luc app nhan goi (dung do cach nhau / tre them)
+
+                // v3 (16/20 byte, tho) -> xu ly trong app; v1/v2 (12 byte) -> da xu ly san.
                 val isRaw = processor.processPacket(buf, packet.length, sample)
+                if (isRaw) {
+                    stats.onPacket(true, processor.lastSeq, processor.lastHasTs, processor.lastEspMicros, t0)
+                } else if (packet.length == 12) {
+                    stats.onPacket(false, 0, false, 0, t0)
+                }
                 if (isRaw || packet.length == 12) {
                     lastPacketAtMs = System.currentTimeMillis()
                     espAddr = packet.address
@@ -174,6 +208,7 @@ class GyroUdpService : Service() {
                             lastNotifAtMs = System.currentTimeMillis()
                             updateNotification("Đã kết nối lại - nhận từ ${packet.address.hostAddress}")
                         }
+                        val tw = System.nanoTime()
                         if (isRaw) {
                             outBuf.putFloat(0, sample[0])
                             outBuf.putFloat(4, sample[1])
@@ -182,6 +217,8 @@ class GyroUdpService : Service() {
                         } else {
                             relaySocket!!.getOutputStream().write(buf, 0, 12)
                         }
+                        val t1 = System.nanoTime()
+                        stats.onProcessed(t1 - t0, t1 - tw)
                         packetCount++
                         val t = System.currentTimeMillis()
                         if (t - lastNotifAtMs >= NOTIF_EVERY_MS) {
@@ -195,6 +232,8 @@ class GyroUdpService : Service() {
                 }
             } catch (e: Exception) {
                 // relay chưa chạy (chưa root/module chưa load) hoặc mất kết nối TCP -> đóng, thử lại
+                // (mỗi lần vào đây vòng nhận đứng 500 ms: bảng debug đếm "lỗi vòng" + "lỗi cuối")
+                stats.onError("${e.javaClass.simpleName}: ${e.message}")
                 try { relaySocket?.close() } catch (_: Exception) {}
                 relaySocket = null
                 connected = false
@@ -219,9 +258,13 @@ class GyroUdpService : Service() {
             .build()
     }
 
+    // notify() la loi goi binder, doi khi mat vai chuc ms: dua sang luong chinh de
+    // luong nhan UDP khong bi dung (tranh "khung" dinh ky moi lan cap nhat thong bao).
     private fun updateNotification(text: String) {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIF_ID, buildNotification(text))
+        mainHandler.post {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(NOTIF_ID, buildNotification(text))
+        }
     }
 }
 

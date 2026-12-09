@@ -1,6 +1,9 @@
 package com.virtualgyro.client
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -8,7 +11,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -19,6 +24,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnPause: Button
     private lateinit var btnResume: Button
     private lateinit var tvStatus: TextView
+    private lateinit var tvDebug: TextView
+    private lateinit var chkUnicast: CheckBox
+    private lateinit var btnCopyLog: Button
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val refreshRunnable = object : Runnable {
@@ -36,6 +44,22 @@ class MainActivity : AppCompatActivity() {
         btnPause = findViewById(R.id.btnPause)
         btnResume = findViewById(R.id.btnResume)
         tvStatus = findViewById(R.id.tvStatus)
+        tvDebug = findViewById(R.id.tvDebug)
+        chkUnicast = findViewById(R.id.chkUnicast)
+        btnCopyLog = findViewById(R.id.btnCopyLog)
+
+        chkUnicast.isChecked = GyroUdpService.unicastEnabled
+        chkUnicast.setOnCheckedChangeListener { _, checked ->
+            GyroUdpService.unicastEnabled = checked
+        }
+
+        btnCopyLog.setOnClickListener {
+            val stats = GyroUdpService.stats
+            val text = stats.history().ifEmpty { stats.render() }
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("VGDebug", text))
+            Toast.makeText(this, "Đã sao chép ${text.lines().size} dòng", Toast.LENGTH_SHORT).show()
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -87,6 +111,8 @@ class MainActivity : AppCompatActivity() {
             GyroUdpService.needsCalibration -> "Đang hiệu chỉnh - đặt cảm biến nằm yên ~1 giây"
             else -> "Đang chạy"
         }
+
+        tvDebug.text = GyroUdpService.stats.render()
 
         btnStart.isEnabled = !running
         btnPause.isEnabled = running && !paused
